@@ -3,15 +3,18 @@
 import { useEffect } from "react";
 import { flushQueuedTransactions } from "@/lib/offlineQueue";
 
-/** Registers the PWA service worker and flushes offline-queued
- * transactions whenever connectivity comes back. Mounted once from
- * the root layout. */
 export function ServiceWorkerRegistration() {
   useEffect(() => {
     if ("serviceWorker" in navigator) {
-      navigator.serviceWorker.register("/sw.js").catch((err) => {
-        console.error("Service worker registration failed:", err);
-      });
+      navigator.serviceWorker
+        .register("/sw.js")
+        .then(() => navigator.serviceWorker.ready)
+        .then(() => {
+          if (navigator.onLine) fetch("/new").catch(() => {});
+        })
+        .catch((err) => {
+          console.error("Service worker registration failed:", err);
+        });
     }
 
     const handleOnline = () => {

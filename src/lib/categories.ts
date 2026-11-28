@@ -4,10 +4,7 @@ export type Category = {
   id: string;
   label: string;
   emoji: string;
-  /** Tailwind classes for the round icon chip (light + dark variants). */
   chipClassName: string;
-  /** Hex color used for the donut chart segment (needs a real color
-   * value for inline conic-gradient, not just a Tailwind class). */
   chartColor: string;
 };
 

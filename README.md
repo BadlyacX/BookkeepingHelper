@@ -17,7 +17,9 @@
    ```
 
 2. 在 Supabase 的 SQL Editor 執行 [`supabase/schema.sql`](./supabase/schema.sql) 建立 `transactions` 資料表與 RLS 政策。
-   如果之前已經跑過舊版 schema,改跑 [`supabase/migrations/0001_add_transaction_type.sql`](./supabase/migrations/0001_add_transaction_type.sql) 補上 `type` 欄位。
+   如果之前已經跑過舊版 schema,改依序跑 `supabase/migrations/` 裡還沒跑過的檔案(不要重跑 `schema.sql`):
+   - [`0001_add_transaction_type.sql`](./supabase/migrations/0001_add_transaction_type.sql):補上 `type` 欄位。
+   - [`0002_add_client_id.sql`](./supabase/migrations/0002_add_client_id.sql):補上 `client_id` 欄位與唯一索引(離線佇列重送不會產生重複資料)。**要在部署新版程式之前先跑**,否則新增紀錄會因為找不到欄位而失敗。
 
 3. 安裝套件並啟動開發伺服器:
 
@@ -58,7 +60,7 @@ src/
   lib/
     supabase/client.ts          # Browser 端 Supabase client
     supabase/server.ts          # Server 端 Supabase client(Route Handler / Server Component)
-    offlineQueue.ts             # IndexedDB 離線佇列(離線新增 → 恢復網路後同步)
+    offlineQueue.ts             # IndexedDB 離線佇列(離線新增/編輯/刪除 → 恢復網路後同步,重送冪等)
     categories.ts               # 支出/收入類別定義(icon、顏色,含深色模式配色)
     calculator.ts               # 金額輸入用的簡易計算機邏輯
     date.ts                     # 日期/月份格式化、剩餘天數計算

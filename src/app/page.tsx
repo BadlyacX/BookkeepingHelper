@@ -7,7 +7,9 @@ import { createClient } from "@/lib/supabase/client";
 import {
   deleteQueuedTransaction,
   flushQueuedTransactions,
+  getPendingOps,
   getQueuedTransactions,
+  queueDelete,
 } from "@/lib/offlineQueue";
 import { cacheMonthTransactions, getCachedMonthTransactions } from "@/lib/transactionCache";
 import { findCategory, type TransactionType } from "@/lib/categories";
@@ -42,10 +44,6 @@ const INCOME_COLOR = "#ca8a04";
 const NEGATIVE_COLOR = "#dc2626";
 const INCLUDE_WEEKENDS_KEY = "dailyBudgetIncludeWeekends";
 
-/** Ring showing 支出 as a share of 收入 this month: blue slice for the
- * spent portion, yellow for the rest of income. Caps at a full blue
- * ring if expense >= income (spent it all, or more); grey when there's
- * no income or expense at all yet. */
 function donutBackground(totalExpense: number, totalIncome: number): string {
   if (totalIncome <= 0) return totalExpense > 0 ? EXPENSE_COLOR : "#e5e7eb";
   const ratio = Math.min(totalExpense / totalIncome, 1);
@@ -56,17 +54,26 @@ function donutBackground(totalExpense: number, totalIncome: number): string {
 type DisplayTransaction = Transaction & { pending?: boolean; localId?: string };
 type LoadResult = { data: DisplayTransaction[]; offline: boolean; syncedAt: string | null };
 
-/** Mix in any still-queued (not-yet-synced) transactions for this
- * month, so something just added shows up immediately instead of
- * only after it's actually reached the server. Sorted back into the
- * usual newest-first order. */
 async function mergePending(
   month: string,
-  data: DisplayTransaction[]
+  serverData: DisplayTransaction[]
 ): Promise<DisplayTransaction[]> {
-  const queued = await getQueuedTransactions().catch(() => []);
+  const [queued, ops] = await Promise.all([
+    getQueuedTransactions().catch(() => []),
+    getPendingOps().catch(() => []),
+  ]);
+
+  const opIds = new Set(ops.map((op) => op.txId));
+  const data: DisplayTransaction[] = serverData.filter((tx) => !opIds.has(tx.id));
+  for (const op of ops) {
+    if (op.kind === "update" && isoDateToMonth(op.tx.occurred_on) === month) {
+      data.push({ ...op.tx, pending: true });
+    }
+  }
+
+  const stored = new Set(serverData.map((tx) => tx.client_id).filter(Boolean));
   const pending: DisplayTransaction[] = queued
-    .filter((q) => isoDateToMonth(q.occurred_on) === month)
+    .filter((q) => isoDateToMonth(q.occurred_on) === month && !stored.has(q.localId))
     .map((q) => ({
       id: `pending-${q.localId}`,
       user_id: "",
@@ -85,22 +92,11 @@ async function mergePending(
   );
 }
 
-/**
- * Read straight from IndexedDB — whatever was cached as of the last
- * successful sync — so there's something to paint instantly instead
- * of a blank list while the network fetch below is still in flight.
- */
 async function quickLoadMonth(month: string): Promise<DisplayTransaction[]> {
   const cached = await getCachedMonthTransactions(month).catch(() => null);
   return mergePending(month, cached?.transactions ?? []);
 }
 
-/**
- * GET this month's transactions; on success, refresh the local cache
- * so it's there next time we're offline (or next time we open the
- * app, for the instant cache-first paint above). On failure (offline,
- * or a real server error), fall back to whatever was cached last.
- */
 async function loadMonth(month: string): Promise<LoadResult> {
   let base: { data: DisplayTransaction[]; offline: boolean; syncedAt: string | null };
   try {
@@ -122,20 +118,12 @@ async function loadMonth(month: string): Promise<LoadResult> {
 export default function Home() {
   const [userEmail, setUserEmail] = useState<string | null>(null);
   const [authFailed, setAuthFailed] = useState(false);
-  // Which transactions currently have a delete in flight — guards
-  // against a fast double-tap firing the delete twice (a `deleting`
-  // state alone can't catch a second tap that lands before the
-  // re-render that would've disabled the button).
   const deletingIdsRef = useRef<Set<string>>(new Set());
   const [transactions, setTransactions] = useState<DisplayTransaction[]>([]);
   const [month, setMonth] = useState(currentMonth());
   const [menuOpen, setMenuOpen] = useState(false);
   const [syncMessage, setSyncMessage] = useState<string | null>(null);
   const [showDailyBudget, setShowDailyBudget] = useState(false);
-  // Whether Sat/Sun count as days to spread the balance over. Persisted
-  // per device. The first render is only the "載入中" placeholder (it
-  // doesn't depend on this), so reading storage in the initializer can't
-  // cause a hydration mismatch; on the server it throws and falls back.
   const [includeWeekends, setIncludeWeekends] = useState(() => {
     try {
       return localStorage.getItem(INCLUDE_WEEKENDS_KEY) !== "false";
@@ -151,10 +139,6 @@ export default function Home() {
     const supabase = createClient();
     let settled = false;
 
-    // getSession() 沒有 session(過期/被清掉)、丟出錯誤、或卡在
-    // 重新整理 token 時,userEmail 都不會被設定,畫面就會永遠停在
-    // 「載入中…」。所以每種失敗路徑都要有出口:能登入就導去登入頁,
-    // 不行(離線等)就顯示可以重試的提示。
     function fail() {
       if (settled) return;
       settled = true;
@@ -174,9 +158,6 @@ export default function Home() {
 
     const timer = setTimeout(fail, 8000);
 
-    // getSession() reads the locally-stored session instead of
-    // round-tripping to the Supabase Auth server, so this still
-    // resolves while offline (getUser() would just hang/fail).
     supabase.auth
       .getSession()
       .then(({ data }) => {
@@ -206,47 +187,68 @@ export default function Home() {
     try {
       localStorage.setItem(INCLUDE_WEEKENDS_KEY, String(value));
     } catch {
-      // Private browsing / storage disabled — just won't persist.
     }
   }
 
   useEffect(() => {
     if (!userEmail) return;
     let cancelled = false;
+    let running = false;
+    let rerun = false;
+    let lastRun = 0;
 
     async function run() {
-      // Cache-first: paint instantly from whatever synced last time
-      // (this is what makes offline instant already — do it even when
-      // we're online too, instead of always waiting on the network).
-      const quick = await quickLoadMonth(month);
-      if (cancelled) return;
-      setTransactions(quick);
+      if (running) {
+        rerun = true;
+        return;
+      }
+      running = true;
+      try {
+        const quick = await quickLoadMonth(month);
+        if (cancelled) return;
+        setTransactions(quick);
 
-      // Then quietly revalidate against the server and correct the
-      // list (and the cache) once that comes back.
-      const result = await loadMonth(month);
-      if (cancelled) return;
-      setTransactions(result.data);
-      setOffline(result.offline);
-      if (result.offline) setCacheSyncedAt(result.syncedAt);
+        const result = await loadMonth(month);
+        if (cancelled) return;
+        setTransactions(result.data);
+        setOffline(result.offline);
+        if (result.offline) setCacheSyncedAt(result.syncedAt);
 
-      // Only *after* that settles, try syncing anything still queued
-      // (e.g. just added on the previous screen). This has to happen
-      // in sequence, not at the same time as the fetch above — running
-      // both concurrently can catch a transaction mid-sync: already
-      // written to Supabase, but not yet cleared from the local queue,
-      // which would show it twice (once synced, once still "pending").
-      if (!result.offline) {
-        const { synced } = await flushQueuedTransactions();
-        if (cancelled || synced === 0) return;
-        const after = await loadMonth(month);
-        if (!cancelled) setTransactions(after.data);
+        if (!result.offline) {
+          const { synced, dropped } = await flushQueuedTransactions();
+          if (cancelled) return;
+          if (dropped > 0) {
+            setSyncMessage(`有 ${dropped} 筆修改因為該紀錄已在其他裝置刪除,所以沒有套用`);
+          }
+          if (synced === 0 && dropped === 0) return;
+          const after = await loadMonth(month);
+          if (!cancelled) setTransactions(after.data);
+        }
+      } finally {
+        running = false;
+        lastRun = Date.now();
+        if (rerun && !cancelled) {
+          rerun = false;
+          void run();
+        }
       }
     }
 
-    run();
+    void run();
+
+    function handleVisible() {
+      if (document.visibilityState === "visible" && Date.now() - lastRun > 5000) void run();
+    }
+    function handleOnline() {
+      void run();
+    }
+    document.addEventListener("visibilitychange", handleVisible);
+    window.addEventListener("online", handleOnline);
+
     return () => {
       cancelled = true;
+      document.removeEventListener("visibilitychange", handleVisible);
+      window.removeEventListener("online", handleOnline);
     };
   }, [userEmail, month]);
 
@@ -260,9 +262,6 @@ export default function Home() {
     return { totalExpense, totalIncome };
   }, [transactions]);
 
-  // Per-category share of this month's 支出 / 收入 for the breakdown
-  // popup. Categories at 0% (no transactions, or rounding to 0.0%)
-  // are left out; biggest first.
   const breakdown = useMemo(() => {
     if (!breakdownType) return [];
     const total = breakdownType === "expense" ? totalExpense : totalIncome;
@@ -296,11 +295,13 @@ export default function Home() {
   }
 
   async function handleSync() {
-    const { synced, remaining } = await flushQueuedTransactions();
+    const { synced, remaining, dropped } = await flushQueuedTransactions();
     setSyncMessage(
-      synced === 0 && remaining === 0
+      synced === 0 && remaining === 0 && dropped === 0
         ? "沒有待同步的離線紀錄"
-        : `已同步 ${synced} 筆${remaining > 0 ? `,還有 ${remaining} 筆待同步` : ""}`
+        : `已同步 ${synced} 筆` +
+            (remaining > 0 ? `,還有 ${remaining} 筆待同步` : "") +
+            (dropped > 0 ? `,${dropped} 筆修改因紀錄已在其他裝置刪除而略過` : "")
     );
     await refresh();
   }
@@ -319,24 +320,22 @@ export default function Home() {
       }
 
       try {
-        const res = await fetch(`/api/transactions/${tx.id}`, { method: "DELETE" });
-        if (!res.ok) {
-          setSyncMessage("刪除失敗,請確認網路連線後再試一次");
-          return;
-        }
+        await queueDelete(tx.id);
       } catch {
-        setSyncMessage("刪除失敗,請確認網路連線後再試一次");
+        setSyncMessage("刪除失敗,無法寫入這台裝置的儲存空間");
         return;
       }
       await refresh();
+      if (navigator.onLine) {
+        const { synced } = await flushQueuedTransactions();
+        if (synced > 0) await refresh();
+      }
     } finally {
       deletingIdsRef.current.delete(tx.id);
     }
   }
 
   if (!userEmail) {
-    // proxy.ts 已經在 server 端擋掉未登入的請求,這裡短暫顯示只是
-    // 因為瀏覽器端的 getUser() 還沒回來。
     return (
       <main className="flex-1 flex flex-col items-center justify-center gap-3 p-8">
         <p className="text-sm text-gray-500 dark:text-slate-400">
@@ -609,9 +608,7 @@ export default function Home() {
                 return (
                   <SwipeToDelete
                     key={tx.id}
-                    // 還沒同步到伺服器的項目沒有真正的資料庫 id,點進去編輯
-                    // 會 404,所以不給 href——但一樣可以左滑刪除。
-                    href={tx.pending ? undefined : `/new?id=${tx.id}`}
+                    href={`/new?id=${tx.id}`}
                     onDelete={() => handleDeleteTransaction(tx)}
                   >
                     <span

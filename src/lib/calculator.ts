@@ -4,7 +4,6 @@ export type CalculatorState = {
   display: string;
   previousValue: number | null;
   operator: Operator | null;
-  /** Next digit press should replace `display` instead of appending. */
   overwrite: boolean;
 };
 
@@ -20,7 +19,6 @@ const MAX_DIGITS = 9;
 function compute(a: number, b: number, op: Operator): number {
   const result =
     op === "+" ? a + b : op === "-" ? a - b : op === "×" ? a * b : b === 0 ? a : a / b;
-  // Avoid floating point noise like 0.1 + 0.2 = 0.30000000000000004.
   return Math.round(result * 100) / 100;
 }
 
@@ -87,9 +85,6 @@ export function calculatorReducer(
     case "clear":
       return initialCalculatorState;
 
-    // Load a preset amount (e.g. when opening an existing transaction
-    // to edit). Pressing a digit next starts a fresh number, like
-    // recalling a value on a real calculator.
     case "set":
       return {
         display: formatNumber(action.value),
@@ -103,7 +98,6 @@ export function calculatorReducer(
   }
 }
 
-/** The amount to submit: folds in any pending operator/operand. */
 export function calculatorValue(state: CalculatorState): number {
   const current = parseFloat(state.display);
   if (state.previousValue !== null && state.operator) {

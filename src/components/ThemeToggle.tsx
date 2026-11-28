@@ -4,12 +4,6 @@ import { useEffect, useState } from "react";
 import { applyTheme, type Theme } from "@/lib/theme";
 
 export function ThemeToggle() {
-  // Always starts as "light" so the very first client render matches
-  // the statically-built HTML (avoids a hydration mismatch on this
-  // component's markup). The blocking init script in layout.tsx has
-  // already set the real theme on <html> before hydration though, so
-  // this effect just syncs local state from that external DOM state
-  // — a legitimate use of setState-in-effect, not a workaround.
   const [theme, setTheme] = useState<Theme>("light");
 
   useEffect(() => {

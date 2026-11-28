@@ -1,104 +1,185 @@
 "use client";
 
-import type { NewTransaction } from "./types";
-import { openDb, PENDING_STORE } from "./db";
-
-/**
- * IndexedDB-backed queue for transactions created while offline.
- * See 記帳小幫手 技術架構規劃.md — 「前端本機儲存(離線用)」。
- *
- * Flow: save() while offline → flush() once back online → rows are
- * POSTed to the API and removed from the local queue on success.
- */
+import type { NewTransaction, Transaction } from "./types";
+import { openDb, PENDING_OPS_STORE, PENDING_STORE } from "./db";
 
 export type QueuedTransaction = NewTransaction & {
   localId: string;
   queuedAt: string;
 };
 
-/** Queue a transaction locally (e.g. because navigator.onLine is false). */
+export type PendingOp =
+  | { txId: string; kind: "update"; queuedAt: string; tx: Transaction }
+  | { txId: string; kind: "delete"; queuedAt: string };
+
+function run<T>(
+  storeName: string,
+  mode: IDBTransactionMode,
+  action: (store: IDBObjectStore) => IDBRequest<T>
+): Promise<T> {
+  return openDb().then(
+    (db) =>
+      new Promise<T>((resolve, reject) => {
+        const request = action(db.transaction(storeName, mode).objectStore(storeName));
+        request.onsuccess = () => resolve(request.result);
+        request.onerror = () => reject(request.error);
+      })
+  );
+}
+
 export async function queueTransaction(
   tx: NewTransaction
 ): Promise<QueuedTransaction> {
-  const db = await openDb();
   const queued: QueuedTransaction = {
     ...tx,
     localId: crypto.randomUUID(),
     queuedAt: new Date().toISOString(),
   };
-
-  await new Promise<void>((resolve, reject) => {
-    const store = db
-      .transaction(PENDING_STORE, "readwrite")
-      .objectStore(PENDING_STORE);
-    const request = store.add(queued);
-    request.onsuccess = () => resolve();
-    request.onerror = () => reject(request.error);
-  });
-
+  await run(PENDING_STORE, "readwrite", (store) => store.add(queued));
   return queued;
 }
 
-export async function getQueuedTransactions(): Promise<QueuedTransaction[]> {
-  const db = await openDb();
-  return new Promise((resolve, reject) => {
-    const store = db.transaction(PENDING_STORE, "readonly").objectStore(PENDING_STORE);
-    const request = store.getAll();
-    request.onsuccess = () => resolve(request.result as QueuedTransaction[]);
-    request.onerror = () => reject(request.error);
-  });
+export function getQueuedTransactions(): Promise<QueuedTransaction[]> {
+  return run(PENDING_STORE, "readonly", (store) => store.getAll()) as Promise<
+    QueuedTransaction[]
+  >;
 }
 
-/** Discard a not-yet-synced transaction (e.g. the user deleted it
- * before it ever reached the server). */
+export async function getQueuedTransaction(
+  localId: string
+): Promise<QueuedTransaction | null> {
+  const found = await run(PENDING_STORE, "readonly", (store) => store.get(localId));
+  return (found as QueuedTransaction | undefined) ?? null;
+}
+
+export async function updateQueuedTransaction(
+  localId: string,
+  tx: NewTransaction
+): Promise<boolean> {
+  const existing = await getQueuedTransaction(localId);
+  if (!existing) return false;
+  await run(PENDING_STORE, "readwrite", (store) =>
+    store.put({ ...existing, ...tx, note: tx.note })
+  );
+  return true;
+}
+
 export async function deleteQueuedTransaction(localId: string): Promise<void> {
-  return removeQueuedTransaction(localId);
+  await run(PENDING_STORE, "readwrite", (store) => store.delete(localId));
 }
 
-async function removeQueuedTransaction(localId: string): Promise<void> {
-  const db = await openDb();
-  await new Promise<void>((resolve, reject) => {
-    const store = db
-      .transaction(PENDING_STORE, "readwrite")
-      .objectStore(PENDING_STORE);
-    const request = store.delete(localId);
-    request.onsuccess = () => resolve();
-    request.onerror = () => reject(request.error);
-  });
+export function getPendingOps(): Promise<PendingOp[]> {
+  return run(PENDING_OPS_STORE, "readonly", (store) => store.getAll()) as Promise<
+    PendingOp[]
+  >;
 }
 
-/**
- * Attempt to POST every queued transaction to the API. Successfully
- * synced rows are removed from the local queue; failures stay queued
- * for the next retry (e.g. next "online" event).
- */
-export async function flushQueuedTransactions(): Promise<{
+export async function getPendingOp(txId: string): Promise<PendingOp | null> {
+  const found = await run(PENDING_OPS_STORE, "readonly", (store) => store.get(txId));
+  return (found as PendingOp | undefined) ?? null;
+}
+
+export async function queueUpdate(
+  base: Transaction,
+  changes: NewTransaction
+): Promise<void> {
+  const op: PendingOp = {
+    txId: base.id,
+    kind: "update",
+    queuedAt: new Date().toISOString(),
+    tx: { ...base, ...changes, note: changes.note ?? null },
+  };
+  await run(PENDING_OPS_STORE, "readwrite", (store) => store.put(op));
+}
+
+export async function queueDelete(txId: string): Promise<void> {
+  const op: PendingOp = { txId, kind: "delete", queuedAt: new Date().toISOString() };
+  await run(PENDING_OPS_STORE, "readwrite", (store) => store.put(op));
+}
+
+async function removePendingOp(txId: string): Promise<void> {
+  await run(PENDING_OPS_STORE, "readwrite", (store) => store.delete(txId));
+}
+
+export type FlushResult = {
   synced: number;
   remaining: number;
-}> {
+  dropped: number;
+};
+
+let inFlight: Promise<FlushResult> | null = null;
+
+export function flushQueuedTransactions(): Promise<FlushResult> {
+  if (!inFlight) {
+    inFlight = doFlush().finally(() => {
+      inFlight = null;
+    });
+  }
+  return inFlight;
+}
+
+function jsonInit(method: string, body: unknown): RequestInit {
+  return {
+    method,
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  };
+}
+
+async function doFlush(): Promise<FlushResult> {
   const pending = await getQueuedTransactions();
+  const ops = await getPendingOps();
   let synced = 0;
+  let dropped = 0;
 
   for (const tx of pending) {
     try {
-      const res = await fetch("/api/transactions", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
+      const res = await fetch(
+        "/api/transactions",
+        jsonInit("POST", {
+          client_id: tx.localId,
           type: tx.type,
           occurred_on: tx.occurred_on,
           amount: tx.amount,
           category: tx.category,
           note: tx.note,
-        }),
-      });
+        })
+      );
       if (!res.ok) continue;
-      await removeQueuedTransaction(tx.localId);
+      await deleteQueuedTransaction(tx.localId);
       synced += 1;
     } catch {
-      // Still offline or request failed — leave it queued.
     }
   }
 
-  return { synced, remaining: pending.length - synced };
+  for (const op of ops) {
+    try {
+      const res =
+        op.kind === "delete"
+          ? await fetch(`/api/transactions/${op.txId}`, { method: "DELETE" })
+          : await fetch(
+              `/api/transactions/${op.txId}`,
+              jsonInit("PATCH", {
+                type: op.tx.type,
+                occurred_on: op.tx.occurred_on,
+                amount: op.tx.amount,
+                category: op.tx.category,
+                note: op.tx.note,
+              })
+            );
+
+      if (res.status === 404) {
+        await removePendingOp(op.txId);
+        if (op.kind === "delete") synced += 1;
+        else dropped += 1;
+        continue;
+      }
+      if (!res.ok) continue;
+      await removePendingOp(op.txId);
+      synced += 1;
+    } catch {
+    }
+  }
+
+  return { synced, dropped, remaining: pending.length + ops.length - synced - dropped };
 }

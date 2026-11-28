@@ -3,14 +3,6 @@
 import type { Transaction } from "./types";
 import { openDb, MONTH_CACHE_STORE } from "./db";
 
-/**
- * Caches the last successful GET /api/transactions?month=… response
- * per month, so the app has something to show when offline instead
- * of an empty list. This is read-only local state mirroring the
- * server — it's overwritten on every successful fetch and never
- * itself synced back up (writes go through offlineQueue.ts instead).
- */
-
 type MonthCacheEntry = {
   month: string;
   transactions: Transaction[];
@@ -32,6 +24,21 @@ export async function cacheMonthTransactions(
     request.onsuccess = () => resolve();
     request.onerror = () => reject(request.error);
   });
+}
+
+export async function findCachedTransaction(id: string): Promise<Transaction | null> {
+  const db = await openDb();
+  const entries = await new Promise<MonthCacheEntry[]>((resolve, reject) => {
+    const store = db.transaction(MONTH_CACHE_STORE, "readonly").objectStore(MONTH_CACHE_STORE);
+    const request = store.getAll();
+    request.onsuccess = () => resolve(request.result as MonthCacheEntry[]);
+    request.onerror = () => reject(request.error);
+  });
+  for (const entry of entries) {
+    const found = entry.transactions.find((tx) => tx.id === id);
+    if (found) return found;
+  }
+  return null;
 }
 
 export async function getCachedMonthTransactions(

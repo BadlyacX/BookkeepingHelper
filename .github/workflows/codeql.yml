@@ -6,7 +6,6 @@ on:
   pull_request:
     branches: [main]
   schedule:
-    # 每週一 02:00 UTC 重新掃一次,捕捉新發布的規則
     - cron: "0 2 * * 1"
 
 jobs:
@@ -15,7 +14,6 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
-      # 上傳掃描結果到 Security 分頁需要
       security-events: write
       contents: read
       actions: read

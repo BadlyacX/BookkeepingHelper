@@ -1,12 +1,6 @@
 import { createServerClient } from "@supabase/ssr";
 import { cookies } from "next/headers";
 
-/**
- * Supabase client for use in Server Components, Route Handlers,
- * and Server Actions. Reads/writes the auth session via cookies
- * so login state persists across requests (and across devices via
- * Supabase Auth).
- */
 export async function createClient() {
   const cookieStore = await cookies();
 
@@ -24,8 +18,6 @@ export async function createClient() {
               cookieStore.set(name, value, options)
             );
           } catch {
-            // Called from a Server Component without a response to write to.
-            // Safe to ignore if you have middleware refreshing sessions.
           }
         },
       },

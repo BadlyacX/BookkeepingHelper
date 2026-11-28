@@ -10,9 +10,63 @@ import {
 } from "@/lib/calculator";
 import { categoriesForType } from "@/lib/categories";
 import { formatDateWithWeekday, isToday, shiftDate, todayIsoDate } from "@/lib/date";
-import { queueTransaction } from "@/lib/offlineQueue";
+import {
+  deleteQueuedTransaction,
+  getPendingOp,
+  getQueuedTransaction,
+  queueDelete,
+  queueTransaction,
+  queueUpdate,
+  updateQueuedTransaction,
+} from "@/lib/offlineQueue";
+import { findCachedTransaction } from "@/lib/transactionCache";
 import type { TransactionType } from "@/lib/categories";
 import type { Transaction } from "@/lib/types";
+
+const PENDING_PREFIX = "pending-";
+
+type EditTarget =
+  | { kind: "queued"; localId: string }
+  | { kind: "synced"; base: Transaction };
+
+async function loadEditTarget(
+  editId: string
+): Promise<{ target: EditTarget; tx: Transaction }> {
+  if (editId.startsWith(PENDING_PREFIX)) {
+    const localId = editId.slice(PENDING_PREFIX.length);
+    const queued = await getQueuedTransaction(localId);
+    if (!queued) throw new Error("找不到這筆紀錄(可能已經同步,請回到首頁再點一次)");
+    return {
+      target: { kind: "queued", localId },
+      tx: {
+        id: editId,
+        user_id: "",
+        type: queued.type,
+        occurred_on: queued.occurred_on,
+        amount: queued.amount,
+        category: queued.category,
+        note: queued.note ?? null,
+        created_at: queued.queuedAt,
+      },
+    };
+  }
+
+  const op = await getPendingOp(editId).catch(() => null);
+  if (op?.kind === "delete") throw new Error("這筆紀錄已被刪除");
+  if (op?.kind === "update") return { target: { kind: "synced", base: op.tx }, tx: op.tx };
+
+  let tx: Transaction | null = null;
+  try {
+    const res = await fetch(`/api/transactions/${editId}`);
+    if (!res.ok) throw new Error("找不到這筆紀錄");
+    tx = ((await res.json()) as { data: Transaction }).data;
+  } catch (err) {
+    if (!(err instanceof TypeError)) throw err;
+    tx = await findCachedTransaction(editId).catch(() => null);
+    if (!tx) throw new Error("離線中,而且這筆紀錄還沒有存在這台裝置上");
+  }
+  return { target: { kind: "synced", base: tx }, tx };
+}
 
 const KEYPAD_ROWS: Array<Array<{ label: string; kind: "digit" | "op" | "decimal" | "clear" | "backspace" }>> = [
   [
@@ -72,32 +126,35 @@ function NewTransactionForm() {
   const [loading, setLoading] = useState(!!editId);
   const [error, setError] = useState<string | null>(null);
   const dateInputRef = useRef<HTMLInputElement>(null);
-  // Guards against double-submit from a fast double-tap: `submitting`
-  // (state) only disables the button after React re-renders, and a
-  // second tap can land before that paint happens. A ref updates
-  // synchronously, so checking it is reliable regardless of timing.
   const submittingRef = useRef(false);
   const deletingRef = useRef(false);
+  const targetRef = useRef<EditTarget | null>(null);
 
   const categories = categoriesForType(type);
   const amount = calculatorValue(calc);
 
   useEffect(() => {
     if (!editId) return;
-    fetch(`/api/transactions/${editId}`)
-      .then((res) => {
-        if (!res.ok) throw new Error("找不到這筆紀錄");
-        return res.json();
-      })
-      .then(({ data }: { data: Transaction }) => {
+    let cancelled = false;
+    loadEditTarget(editId)
+      .then(({ target, tx: data }) => {
+        if (cancelled) return;
+        targetRef.current = target;
         setType(data.type);
         setCategoryId(data.category);
         setNote(data.note ?? "");
         setOccurredOn(data.occurred_on);
         dispatch({ type: "set", value: data.amount });
       })
-      .catch((err) => setError(err instanceof Error ? err.message : "載入失敗"))
-      .finally(() => setLoading(false));
+      .catch((err) => {
+        if (!cancelled) setError(err instanceof Error ? err.message : "載入失敗");
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [editId]);
 
   function switchType(nextType: TransactionType) {
@@ -129,46 +186,30 @@ function NewTransactionForm() {
 
     try {
       if (!editId) {
-        // Always queue locally first — same instant, offline-safe path
-        // whether we're online or not, instead of blocking navigation
-        // on a network round trip. The list picks this up immediately
-        // from IndexedDB (shown with a 待同步 label); the home page
-        // itself does the actual sync once it lands (not here — firing
-        // it here races with the home page's own load and can show the
-        // same transaction twice: once synced, once still "pending"
-        // because the queue hadn't been cleared yet when it re-read it).
         await queueTransaction(tx);
         router.push("/");
         router.refresh();
         return;
       }
 
-      // Editing still goes straight to the server — there's no local
-      // queue for updates yet, so this needs the network.
-      let res: Response;
-      try {
-        res = await fetch(`/api/transactions/${editId}`, {
-          method: "PATCH",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(tx),
-        });
-      } catch {
-        setError("網路連線失敗,請稍後再試一次");
+      const target = targetRef.current;
+      if (!target) {
+        setError("紀錄還沒載入完成,請稍後再試一次");
         return;
       }
-
-      if (!res.ok) {
-        // The server reached us and rejected the request (bad data,
-        // RLS, missing column, expired session, ...) — this is a real
-        // error, not an offline situation. Show it instead of quietly
-        // queueing the transaction and pretending it saved.
-        const body = await res.json().catch(() => null);
-        setError(body?.error ?? `送出失敗(HTTP ${res.status})`);
-        return;
+      if (target.kind === "queued") {
+        const updated = await updateQueuedTransaction(target.localId, tx);
+        if (!updated) {
+          setError("這筆紀錄剛剛已經同步了,請回到首頁再點進來編輯");
+          return;
+        }
+      } else {
+        await queueUpdate(target.base, tx);
       }
-
       router.push("/");
       router.refresh();
+    } catch {
+      setError("儲存到這台裝置失敗,請稍後再試一次");
     } finally {
       submittingRef.current = false;
       setSubmitting(false);
@@ -183,16 +224,17 @@ function NewTransactionForm() {
     setDeleting(true);
     setError(null);
     try {
-      const res = await fetch(`/api/transactions/${editId}`, { method: "DELETE" });
-      if (!res.ok) {
-        const body = await res.json().catch(() => null);
-        setError(body?.error ?? `刪除失敗(HTTP ${res.status})`);
+      const target = targetRef.current;
+      if (!target) {
+        setError("紀錄還沒載入完成,請稍後再試一次");
         return;
       }
+      if (target.kind === "queued") await deleteQueuedTransaction(target.localId);
+      else await queueDelete(target.base.id);
       router.push("/");
       router.refresh();
     } catch {
-      setError("網路連線失敗,請稍後再試一次");
+      setError("刪除失敗,請稍後再試一次");
     } finally {
       deletingRef.current = false;
       setDeleting(false);

@@ -1,9 +1,6 @@
 import { createServerClient } from "@supabase/ssr";
 import { NextResponse, type NextRequest } from "next/server";
 
-// Refreshes the Supabase auth session cookie on every request so
-// login state stays valid (needed for the "stay logged in" / PWA
-// auto-login behaviour described in the architecture doc).
 export async function proxy(request: NextRequest) {
   let response = NextResponse.next({ request });
 
@@ -36,7 +33,6 @@ export async function proxy(request: NextRequest) {
   const isApiRoute = pathname.startsWith("/api");
   const isLoginRoute = pathname.startsWith("/login");
 
-  // API routes handle their own 401s (JSON, not a redirect).
   if (isApiRoute) {
     return response;
   }

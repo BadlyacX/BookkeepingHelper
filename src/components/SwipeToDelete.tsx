@@ -3,21 +3,14 @@
 import { useRef, useState, type PointerEvent, type ReactNode } from "react";
 import { useRouter } from "next/navigation";
 
-const DELETE_WIDTH = 76; // px, must match the button's fixed width below
-const DRAG_THRESHOLD = 6; // px of horizontal movement before it counts as a swipe, not a tap
+const DELETE_WIDTH = 76;
+const DRAG_THRESHOLD = 6;
 
-/**
- * A row that reveals a "刪除" button when swiped left, like a native
- * iOS list. Every transaction row uses this — pending (not-yet-synced)
- * rows just aren't given an `href`, so tapping the content does
- * nothing but swipe-to-delete still works.
- */
 export function SwipeToDelete({
   href,
   onDelete,
   children,
 }: {
-  /** Navigate here on a plain tap. Omit for rows that aren't clickable. */
   href?: string;
   onDelete: () => void;
   children: ReactNode;
@@ -32,21 +25,15 @@ export function SwipeToDelete({
   const startOffsetRef = useRef(0);
 
   function onPointerDown(e: PointerEvent<HTMLDivElement>) {
-    // Without this, a mouse (or trackpad) drag starts a text
-    // selection instead of the swipe gesture.
     e.preventDefault();
     draggingRef.current = true;
     movedRef.current = false;
     startXRef.current = e.clientX;
     startOffsetRef.current = openRef.current ? -DELETE_WIDTH : 0;
     setIsDragging(true);
-    // Safari can throw here for some pointer types; capture is just an
-    // optimization (keeps tracking the drag if the finger leaves the
-    // element), so a failure here shouldn't break the gesture.
     try {
       e.currentTarget.setPointerCapture(e.pointerId);
     } catch {
-      // ignore
     }
   }
 
@@ -74,8 +61,6 @@ export function SwipeToDelete({
       return;
     }
     if (openRef.current) {
-      // First tap while open just closes it, matching the usual
-      // swipe-list convention, instead of also navigating.
       e.preventDefault();
       openRef.current = false;
       setDragX(0);
