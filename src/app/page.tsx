@@ -10,6 +10,7 @@ import {
   getPendingOps,
   getQueuedTransactions,
   queueDelete,
+  type FlushResult,
 } from "@/lib/offlineQueue";
 import { cacheMonthTransactions, getCachedMonthTransactions } from "@/lib/transactionCache";
 import { findCategory, type TransactionType } from "@/lib/categories";
@@ -52,6 +53,18 @@ function donutBackground(totalExpense: number, totalIncome: number): string {
 }
 
 type DisplayTransaction = Transaction & { pending?: boolean; localId?: string };
+type SyncMessage = { text: string; error: boolean };
+
+/** What went wrong in a sync, for the status line — server errors are
+ * shown verbatim so a broken deploy / missing migration / expired
+ * session is visible on the phone instead of rows just sitting at
+ * 待同步. Null when there's nothing to report. */
+function flushProblems(r: FlushResult): string | null {
+  const parts: string[] = [];
+  if (r.failed > 0) parts.push(`${r.failed} 筆同步失敗:${r.errors.join("、")}`);
+  if (r.dropped > 0) parts.push(`${r.dropped} 筆修改因紀錄已在其他裝置刪除而略過`);
+  return parts.length > 0 ? parts.join(";") : null;
+}
 type LoadResult = { data: DisplayTransaction[]; offline: boolean; syncedAt: string | null };
 
 async function mergePending(
@@ -122,7 +135,7 @@ export default function Home() {
   const [transactions, setTransactions] = useState<DisplayTransaction[]>([]);
   const [month, setMonth] = useState(currentMonth());
   const [menuOpen, setMenuOpen] = useState(false);
-  const [syncMessage, setSyncMessage] = useState<string | null>(null);
+  const [syncMessage, setSyncMessage] = useState<SyncMessage | null>(null);
   const [showDailyBudget, setShowDailyBudget] = useState(false);
   const [includeWeekends, setIncludeWeekends] = useState(() => {
     try {
@@ -215,12 +228,12 @@ export default function Home() {
         if (result.offline) setCacheSyncedAt(result.syncedAt);
 
         if (!result.offline) {
-          const { synced, dropped } = await flushQueuedTransactions();
+          const flush = await flushQueuedTransactions();
           if (cancelled) return;
-          if (dropped > 0) {
-            setSyncMessage(`有 ${dropped} 筆修改因為該紀錄已在其他裝置刪除,所以沒有套用`);
-          }
-          if (synced === 0 && dropped === 0) return;
+          // Also clears an earlier error once a later sync goes through.
+          const problems = flushProblems(flush);
+          setSyncMessage(problems ? { text: problems, error: flush.failed > 0 } : null);
+          if (flush.synced === 0 && flush.dropped === 0) return;
           const after = await loadMonth(month);
           if (!cancelled) setTransactions(after.data);
         }
@@ -295,14 +308,18 @@ export default function Home() {
   }
 
   async function handleSync() {
-    const { synced, remaining, dropped } = await flushQueuedTransactions();
-    setSyncMessage(
-      synced === 0 && remaining === 0 && dropped === 0
-        ? "沒有待同步的離線紀錄"
-        : `已同步 ${synced} 筆` +
+    const flush = await flushQueuedTransactions();
+    const { synced, remaining, dropped } = flush;
+    const problems = flushProblems(flush);
+    setSyncMessage({
+      text:
+        synced === 0 && remaining === 0 && dropped === 0
+          ? "沒有待同步的離線紀錄"
+          : `已同步 ${synced} 筆` +
             (remaining > 0 ? `,還有 ${remaining} 筆待同步` : "") +
-            (dropped > 0 ? `,${dropped} 筆修改因紀錄已在其他裝置刪除而略過` : "")
-    );
+            (problems ? `;${problems}` : ""),
+      error: flush.failed > 0,
+    });
     await refresh();
   }
 
@@ -322,13 +339,15 @@ export default function Home() {
       try {
         await queueDelete(tx.id);
       } catch {
-        setSyncMessage("刪除失敗,無法寫入這台裝置的儲存空間");
+        setSyncMessage({ text: "刪除失敗,無法寫入這台裝置的儲存空間", error: true });
         return;
       }
       await refresh();
       if (navigator.onLine) {
-        const { synced } = await flushQueuedTransactions();
-        if (synced > 0) await refresh();
+        const flush = await flushQueuedTransactions();
+        const problems = flushProblems(flush);
+        if (problems) setSyncMessage({ text: problems, error: flush.failed > 0 });
+        if (flush.synced > 0) await refresh();
       }
     } finally {
       deletingIdsRef.current.delete(tx.id);
@@ -425,7 +444,16 @@ export default function Home() {
           </p>
         )}
         {syncMessage && (
-          <p className="px-4 pt-2 text-xs text-gray-500 dark:text-slate-400">{syncMessage}</p>
+          <p
+            className={`px-4 pt-2 text-xs break-words ${
+              syncMessage.error
+                ? "text-rose-600 dark:text-rose-400"
+                : "text-gray-500 dark:text-slate-400"
+            }`}
+          >
+            {syncMessage.error ? "⚠️ " : ""}
+            {syncMessage.text}
+          </p>
         )}
 
         <div className="flex justify-around px-4 py-4">

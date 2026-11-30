@@ -105,7 +105,18 @@ export type FlushResult = {
   synced: number;
   remaining: number;
   dropped: number;
+  /** Entries the server answered with an error (not network failures —
+   * those are just "still offline"). They stay queued for retry. */
+  failed: number;
+  /** Distinct server error messages behind `failed`, for display. */
+  errors: string[];
 };
+
+/** The API's `{ error }` message, or the HTTP status if there isn't one. */
+async function serverError(res: Response): Promise<string> {
+  const body = (await res.json().catch(() => null)) as { error?: unknown } | null;
+  return typeof body?.error === "string" ? body.error : `HTTP ${res.status}`;
+}
 
 let inFlight: Promise<FlushResult> | null = null;
 
@@ -131,6 +142,8 @@ async function doFlush(): Promise<FlushResult> {
   const ops = await getPendingOps();
   let synced = 0;
   let dropped = 0;
+  let failed = 0;
+  const errors = new Set<string>();
 
   for (const tx of pending) {
     try {
@@ -145,7 +158,11 @@ async function doFlush(): Promise<FlushResult> {
           note: tx.note,
         })
       );
-      if (!res.ok) continue;
+      if (!res.ok) {
+        failed += 1;
+        errors.add(await serverError(res));
+        continue;
+      }
       await deleteQueuedTransaction(tx.localId);
       synced += 1;
     } catch {
@@ -174,12 +191,22 @@ async function doFlush(): Promise<FlushResult> {
         else dropped += 1;
         continue;
       }
-      if (!res.ok) continue;
+      if (!res.ok) {
+        failed += 1;
+        errors.add(await serverError(res));
+        continue;
+      }
       await removePendingOp(op.txId);
       synced += 1;
     } catch {
     }
   }
 
-  return { synced, dropped, remaining: pending.length + ops.length - synced - dropped };
+  return {
+    synced,
+    dropped,
+    failed,
+    errors: [...errors],
+    remaining: pending.length + ops.length - synced - dropped,
+  };
 }
