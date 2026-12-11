@@ -25,6 +25,7 @@ import type { Transaction } from "@/lib/types";
 import { signOut } from "@/app/login/actions";
 import { ThemeToggle } from "@/components/ThemeToggle";
 import { SwipeToDelete } from "@/components/SwipeToDelete";
+import { useLandscapeSide } from "@/lib/useLandscapeSide";
 
 function groupByDate<T extends { occurred_on: string }>(transactions: T[]): Array<[string, T[]]> {
   const groups = new Map<string, T[]>();
@@ -147,6 +148,11 @@ export default function Home() {
   const [breakdownType, setBreakdownType] = useState<TransactionType | null>(null);
   const [offline, setOffline] = useState(false);
   const [cacheSyncedAt, setCacheSyncedAt] = useState<string | null>(null);
+  // Landscape splits the page in two: the transaction list sits at the
+  // phone's top edge and the donut summary at its bottom edge, so which
+  // side each lands on follows the way the phone was turned.
+  const landscapeSide = useLandscapeSide();
+  const landscape = landscapeSide !== null;
 
   useEffect(() => {
     const supabase = createClient();
@@ -382,7 +388,11 @@ export default function Home() {
   }
 
   return (
-    <main className="flex flex-col max-w-md w-full mx-auto bg-white dark:bg-slate-900 h-dvh overflow-hidden relative">
+    <main
+      className={`flex flex-col w-full mx-auto bg-white dark:bg-slate-900 h-dvh overflow-hidden relative ${
+        landscape ? "" : "max-w-md"
+      }`}
+    >
       <header className="shrink-0 flex items-center gap-3 px-4 py-3 border-b border-gray-100 dark:border-slate-700 relative">
         <button
           type="button"
@@ -428,7 +438,23 @@ export default function Home() {
         )}
       </header>
 
-      <div className="shrink-0">
+      <div
+        className={`flex-1 min-h-0 flex ${
+          // Summary comes first in the DOM: reverse the row to put the list
+          // on the left when the phone's top edge points left.
+          landscapeSide === "left" ? "flex-row-reverse" : landscapeSide === "right" ? "flex-row" : "flex-col"
+        }`}
+      >
+      <section
+        className={
+          landscape
+            ? `w-80 shrink-0 flex flex-col overflow-y-auto border-gray-100 dark:border-slate-700 ${
+                landscapeSide === "left" ? "border-l" : "border-r"
+              }`
+            : "shrink-0"
+        }
+      >
+       <div className={landscape ? "my-auto" : ""}>
         {offline && (
           <p className="px-4 pt-2 text-xs text-amber-600 dark:text-amber-400">
             📡 目前離線,顯示
@@ -499,6 +525,75 @@ export default function Home() {
             </button>
           </div>
         </div>
+       </div>
+      </section>
+
+      <section className="flex-1 min-h-0 relative">
+      <div className="h-full overflow-y-auto overscroll-contain pb-24">
+        {dayGroups.length === 0 && (
+          <p className="text-center text-sm text-gray-400 dark:text-slate-500 py-8">
+            這個月還沒有紀錄,點右下角「+」開始記帳。
+          </p>
+        )}
+        {dayGroups.map(([date, txs]) => {
+          const dayNet = txs.reduce(
+            (sum, tx) => sum + (tx.type === "income" ? tx.amount : -tx.amount),
+            0
+          );
+          return (
+            <div key={date}>
+              <div className="flex justify-between px-4 py-2 bg-gray-50 dark:bg-slate-800 text-xs text-gray-500 dark:text-slate-400">
+                <span>{date}</span>
+                <span className={dayNet < 0 ? "text-rose-600 dark:text-rose-400" : "text-emerald-600 dark:text-emerald-400"}>
+                  {dayNet > 0 ? "+" : ""}
+                  {formatAmount(dayNet)}
+                </span>
+              </div>
+              {txs.map((tx) => {
+                const category = findCategory(tx.type, tx.category);
+                return (
+                  <SwipeToDelete
+                    key={tx.id}
+                    href={`/new?id=${tx.id}`}
+                    onDelete={() => handleDeleteTransaction(tx)}
+                  >
+                    <span
+                      className={`w-9 h-9 rounded-full flex items-center justify-center text-lg shrink-0 ${category?.chipClassName ?? "bg-gray-100 dark:bg-slate-700"}`}
+                    >
+                      {category?.emoji ?? "🔖"}
+                    </span>
+                    <span className="flex-1 text-sm truncate dark:text-slate-100">
+                      {category?.label ?? tx.category}
+                      {tx.note ? `‧${tx.note}` : ""}
+                      {tx.pending && (
+                        <span className="ml-1.5 text-xs text-amber-600 dark:text-amber-400">
+                          ⏳ 待同步
+                        </span>
+                      )}
+                    </span>
+                    <span
+                      className={`text-sm font-medium tabular-nums ${tx.type === "income" ? "text-emerald-600 dark:text-emerald-400" : "text-gray-900 dark:text-slate-100"}`}
+                    >
+                      {tx.type === "income" ? "+" : "-"}
+                      {formatAmount(tx.amount)}
+                    </span>
+                  </SwipeToDelete>
+                );
+              })}
+            </div>
+          );
+        })}
+      </div>
+
+      {/* Pinned to the list's corner, so in landscape it never covers the donut. */}
+      <Link
+        href="/new"
+        aria-label="新增紀錄"
+        className="absolute bottom-6 right-6 w-14 h-14 rounded-full bg-indigo-600 text-white text-2xl flex items-center justify-center shadow-lg"
+      >
+        +
+      </Link>
+      </section>
       </div>
 
       {breakdownType &&
@@ -610,70 +705,6 @@ export default function Home() {
           </div>,
           document.body
         )}
-
-      <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain pb-24">
-        {dayGroups.length === 0 && (
-          <p className="text-center text-sm text-gray-400 dark:text-slate-500 py-8">
-            這個月還沒有紀錄,點右下角「+」開始記帳。
-          </p>
-        )}
-        {dayGroups.map(([date, txs]) => {
-          const dayNet = txs.reduce(
-            (sum, tx) => sum + (tx.type === "income" ? tx.amount : -tx.amount),
-            0
-          );
-          return (
-            <div key={date}>
-              <div className="flex justify-between px-4 py-2 bg-gray-50 dark:bg-slate-800 text-xs text-gray-500 dark:text-slate-400">
-                <span>{date}</span>
-                <span className={dayNet < 0 ? "text-rose-600 dark:text-rose-400" : "text-emerald-600 dark:text-emerald-400"}>
-                  {dayNet > 0 ? "+" : ""}
-                  {formatAmount(dayNet)}
-                </span>
-              </div>
-              {txs.map((tx) => {
-                const category = findCategory(tx.type, tx.category);
-                return (
-                  <SwipeToDelete
-                    key={tx.id}
-                    href={`/new?id=${tx.id}`}
-                    onDelete={() => handleDeleteTransaction(tx)}
-                  >
-                    <span
-                      className={`w-9 h-9 rounded-full flex items-center justify-center text-lg shrink-0 ${category?.chipClassName ?? "bg-gray-100 dark:bg-slate-700"}`}
-                    >
-                      {category?.emoji ?? "🔖"}
-                    </span>
-                    <span className="flex-1 text-sm truncate dark:text-slate-100">
-                      {category?.label ?? tx.category}
-                      {tx.note ? `‧${tx.note}` : ""}
-                      {tx.pending && (
-                        <span className="ml-1.5 text-xs text-amber-600 dark:text-amber-400">
-                          ⏳ 待同步
-                        </span>
-                      )}
-                    </span>
-                    <span
-                      className={`text-sm font-medium tabular-nums ${tx.type === "income" ? "text-emerald-600 dark:text-emerald-400" : "text-gray-900 dark:text-slate-100"}`}
-                    >
-                      {tx.type === "income" ? "+" : "-"}
-                      {formatAmount(tx.amount)}
-                    </span>
-                  </SwipeToDelete>
-                );
-              })}
-            </div>
-          );
-        })}
-      </div>
-
-      <Link
-        href="/new"
-        aria-label="新增紀錄"
-        className="fixed bottom-6 right-6 w-14 h-14 rounded-full bg-indigo-600 text-white text-2xl flex items-center justify-center shadow-lg"
-      >
-        +
-      </Link>
     </main>
   );
 }
