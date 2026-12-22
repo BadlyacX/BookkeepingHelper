@@ -20,6 +20,7 @@ import {
   updateQueuedTransaction,
 } from "@/lib/offlineQueue";
 import { findCachedTransaction } from "@/lib/transactionCache";
+import { useLandscapeSide } from "@/lib/useLandscapeSide";
 import type { TransactionType } from "@/lib/categories";
 import type { Transaction } from "@/lib/types";
 
@@ -129,6 +130,11 @@ function NewTransactionForm() {
   const submittingRef = useRef(false);
   const deletingRef = useRef(false);
   const targetRef = useRef<EditTarget | null>(null);
+  // Same split as the home page: the portrait layout's lower half (keypad)
+  // sits at the phone's top edge and its upper half (categories) at the
+  // bottom edge, so the two swap sides with the way the phone was turned.
+  const landscapeSide = useLandscapeSide();
+  const landscape = landscapeSide !== null;
 
   const categories = categoriesForType(type);
   const amount = calculatorValue(calc);
@@ -250,8 +256,12 @@ function NewTransactionForm() {
   }
 
   return (
-    <main className="flex-1 flex flex-col max-w-md w-full mx-auto bg-white dark:bg-slate-900 min-h-dvh">
-      <header className="flex items-center gap-3 px-4 py-3 border-b border-gray-100 dark:border-slate-700">
+    <main
+      className={`flex flex-col w-full mx-auto bg-white dark:bg-slate-900 ${
+        landscape ? "h-dvh overflow-hidden" : "flex-1 max-w-md min-h-dvh"
+      }`}
+    >
+      <header className="shrink-0 flex items-center gap-3 px-4 py-3 border-b border-gray-100 dark:border-slate-700">
         <button
           type="button"
           onClick={() => router.back()}
@@ -293,7 +303,19 @@ function NewTransactionForm() {
         )}
       </header>
 
-      <div className="grid grid-cols-4 gap-y-4 px-4 py-4">
+      <div
+        className={`flex-1 min-h-0 flex ${
+          // Categories come first in the DOM: reverse the row to put the keypad
+          // on the left when the phone's top edge points left.
+          landscapeSide === "left" ? "flex-row-reverse" : landscapeSide === "right" ? "flex-row" : "flex-col"
+        }`}
+      >
+      <section className={landscape ? "flex-1 min-w-0 overflow-y-auto overscroll-contain" : ""}>
+      <div
+        className={`grid gap-y-4 px-4 py-4 ${
+          landscape ? "grid-cols-[repeat(auto-fill,minmax(4.5rem,1fr))]" : "grid-cols-4"
+        }`}
+      >
         {categories.map((cat) => (
           <button
             key={cat.id}
@@ -312,9 +334,22 @@ function NewTransactionForm() {
           </button>
         ))}
       </div>
+      </section>
 
-      <div className="mt-auto">
-        <div className="flex items-center gap-3 px-4 py-3 border-t border-gray-100 dark:border-slate-700">
+      <section
+        className={
+          landscape
+            ? `w-1/2 max-w-md shrink-0 flex flex-col overflow-y-auto border-gray-100 dark:border-slate-700 ${
+                landscapeSide === "left" ? "border-r" : "border-l"
+              }`
+            : "mt-auto"
+        }
+      >
+        <div
+          className={`shrink-0 flex items-center gap-3 px-4 border-gray-100 dark:border-slate-700 ${
+            landscape ? "py-2" : "py-3 border-t"
+          }`}
+        >
           <span className="text-2xl">
             {categoryId ? categories.find((c) => c.id === categoryId)?.emoji : "🙂"}
           </span>
@@ -323,7 +358,7 @@ function NewTransactionForm() {
             value={note}
             onChange={(e) => setNote(e.target.value)}
             placeholder="備註"
-            className="flex-1 text-sm outline-none bg-transparent dark:text-slate-100 placeholder:dark:text-slate-500"
+            className="flex-1 min-w-0 text-sm outline-none bg-transparent dark:text-slate-100 placeholder:dark:text-slate-500"
           />
           <span className="text-lg font-semibold tabular-nums dark:text-slate-100">
             $ {calc.display}
@@ -331,10 +366,10 @@ function NewTransactionForm() {
         </div>
 
         {error && (
-          <p className="px-4 pb-2 text-sm text-red-600 dark:text-red-400">{error}</p>
+          <p className="shrink-0 px-4 pb-2 text-sm text-red-600 dark:text-red-400">{error}</p>
         )}
 
-        <div className="flex items-center justify-between px-4 py-2 bg-indigo-50 dark:bg-indigo-950/50 text-indigo-900 dark:text-indigo-200">
+        <div className="shrink-0 flex items-center justify-between px-4 py-2 bg-indigo-50 dark:bg-indigo-950/50 text-indigo-900 dark:text-indigo-200">
           <button
             type="button"
             onClick={() => setOccurredOn((d) => shiftDate(d, -1))}
@@ -366,7 +401,12 @@ function NewTransactionForm() {
           </button>
         </div>
 
-        <div className="grid grid-cols-5 gap-px bg-indigo-100 dark:bg-slate-700 p-px">
+        <div
+          className={`grid grid-cols-5 gap-px bg-indigo-100 dark:bg-slate-700 p-px ${
+            // Landscape is short: let the rows share whatever height is left.
+            landscape ? "flex-1 grid-rows-[repeat(4,minmax(2.5rem,1fr))]" : ""
+          }`}
+        >
           {KEYPAD_ROWS.map((row, rowIndex) =>
             row.map((key) => (
               <button
@@ -380,7 +420,7 @@ function NewTransactionForm() {
                   else if (key.kind === "backspace") dispatch({ type: "backspace" });
                   else dispatch({ type: "operator", operator: key.label as Operator });
                 }}
-                className={`h-14 flex items-center justify-center text-lg font-medium ${
+                className={`${landscape ? "h-full" : "h-14"} flex items-center justify-center text-lg font-medium ${
                   key.kind === "op" || key.kind === "clear" || key.kind === "backspace"
                     ? "bg-indigo-100 dark:bg-indigo-900/50 text-indigo-700 dark:text-indigo-300"
                     : "bg-white dark:bg-slate-800 text-gray-800 dark:text-slate-100"
@@ -400,6 +440,7 @@ function NewTransactionForm() {
             {submitting ? "…" : editId ? "更新" : "OK"}
           </button>
         </div>
+      </section>
       </div>
     </main>
   );
