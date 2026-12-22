@@ -3,7 +3,7 @@
 import { usePathname } from "next/navigation";
 
 /** Pages that already have a landscape layout and shouldn't be covered. */
-const LANDSCAPE_READY_PATHS = new Set(["/"]);
+const LANDSCAPE_READY_PATHS = new Set(["/", "/new"]);
 
 export function PortraitLock() {
   const pathname = usePathname();
